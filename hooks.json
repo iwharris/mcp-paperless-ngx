@@ -1,0 +1,17 @@
+{
+  "paperless-readonly-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*[Pp]aperless.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/enforce-readonly.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

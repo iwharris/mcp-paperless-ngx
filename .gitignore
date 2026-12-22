@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local keys
+.env
+.env.*
+*.pem
+*.key
+api-token
+
+# Downloaded documents & temp files
+*.pdf
+tmp/
+.tmp/
+
+# Node / UI build
+ui/node_modules/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

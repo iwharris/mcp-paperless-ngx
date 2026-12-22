@@ -1,0 +1,13 @@
+{
+  "name": "paperless-ngx",
+  "displayName": "Paperless-ngx (Read-Only)",
+  "version": "0.1.0",
+  "description": "Strictly read-only Paperless-ngx integration for two-stage document discovery and user-approved OCR/PDF retrieval.",
+  "repository": "https://github.com/iwharris/mcp-paperless-ngx",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Search Paperless-ngx for recent tax documents",
+    "List available tags and correspondents in Paperless-ngx",
+    "Check Paperless-ngx connection health and document count"
+  ]
+}

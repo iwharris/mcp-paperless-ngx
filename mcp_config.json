@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "paperless-ngx": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/run-server.sh"
+      ],
+      "env": {
+        "PAPERLESS_CONFIG_FILE": "~/.config/paperless-mcp/config.env",
+        "PAPERLESS_TOKEN_FILE": "~/.config/paperless-mcp/api-token",
+        "PAPERLESS_VERIFY_SSL": "true",
+        "PAPERLESS_REQUIRE_APPROVAL_TOKEN": "true",
+        "PAPERLESS_CACHE_DIR": "/tmp/paperless-mcp-cache",
+        "PAPERLESS_CACHE_TTL_MINUTES": "60"
+      }
+    }
+  }
+}

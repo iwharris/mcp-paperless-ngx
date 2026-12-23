@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Python, Node Hook, UI Bundle & Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install Python dependencies
+        run: uv sync --directory server --frozen
+
+      - name: Run Python server unit tests
+        run: uv run --directory server pytest -v
+
+      - name: Run Node PreToolUse hook unit tests
+        run: node --test server/tests/test_hook.mjs
+
+      - name: Validate JSON manifests and shell scripts
+        run: |
+          node -e 'for (const f of ["plugin.json", "hooks.json", "mcp_config.json"]) { JSON.parse(require("fs").readFileSync(f, "utf8")); console.log("OK", f); }'
+          bash -n scripts/run-server.sh scripts/install-local.sh
+
+      - name: Type-check and verify MCP App UI bundle is up to date
+        run: |
+          npm ci --prefix ui
+          ./ui/node_modules/.bin/tsc -p ui/tsconfig.json --noEmit
+          npm run build --prefix ui
+          git diff --exit-code server/src/paperless_mcp/ui/app.html

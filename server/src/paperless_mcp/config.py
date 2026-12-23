@@ -15,6 +15,7 @@ DEFAULT_CACHE_TTL_MINUTES = 60
 DEFAULT_APPROVAL_TTL_SECONDS = 600
 DEFAULT_MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MiB
 DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_TAXONOMY_CACHE_TTL_SECONDS = 60.0
 
 
 class ConfigError(ValueError):
@@ -53,6 +54,18 @@ def _parse_positive_float(raw: str | None, *, default: float, name: str) -> floa
         raise ConfigError(f"{name} must be a number, got {raw!r}.") from exc
     if value <= 0:
         raise ConfigError(f"{name} must be positive, got {value}.")
+    return value
+
+
+def _parse_non_negative_float(raw: str | None, *, default: float, name: str) -> float:
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got {raw!r}.") from exc
+    if value < 0:
+        raise ConfigError(f"{name} must be >= 0, got {value}.")
     return value
 
 
@@ -143,6 +156,7 @@ class PaperlessConfig:
     cache_ttl_minutes: int = DEFAULT_CACHE_TTL_MINUTES
     max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES
     http_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    taxonomy_cache_ttl_seconds: float = DEFAULT_TAXONOMY_CACHE_TTL_SECONDS
 
     @property
     def token(self) -> str:
@@ -229,6 +243,11 @@ class PaperlessConfig:
             default=DEFAULT_TIMEOUT_SECONDS,
             name="PAPERLESS_TIMEOUT_SECONDS",
         )
+        taxonomy_cache_ttl_seconds = _parse_non_negative_float(
+            merged.get("PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS"),
+            default=DEFAULT_TAXONOMY_CACHE_TTL_SECONDS,
+            name="PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS",
+        )
 
         return cls(
             base_url=base_url,
@@ -241,4 +260,5 @@ class PaperlessConfig:
             cache_ttl_minutes=cache_ttl_minutes,
             max_pdf_bytes=max_pdf_bytes,
             http_timeout_seconds=http_timeout_seconds,
+            taxonomy_cache_ttl_seconds=taxonomy_cache_ttl_seconds,
         )

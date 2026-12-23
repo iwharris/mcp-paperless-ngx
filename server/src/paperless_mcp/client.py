@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping, Sequence
+import asyncio
+import time
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -77,8 +79,12 @@ class PaperlessReadOnlyClient:
         config: PaperlessConfig,
         *,
         http_client: httpx.AsyncClient | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._config = config
+        self._clock = clock
+        self._taxonomy_cache: dict[str, tuple[float, dict[int, str]]] = {}
+        self._taxonomy_locks: dict[str, asyncio.Lock] = {}
         self._owns_client = http_client is None
         self._http = (
             http_client
@@ -169,24 +175,44 @@ class PaperlessReadOnlyClient:
             if isinstance(item, dict) and "id" in item
         ]
 
+    def invalidate_taxonomy_cache(self) -> None:
+        """Clear cached tag, correspondent, and document type lookup maps."""
+        self._taxonomy_cache.clear()
+
     async def _fetch_all_taxonomy_map(self, endpoint: str) -> dict[int, str]:
-        """Fetch all taxonomy entries (up to 10 pages) for ID <-> name resolution."""
-        mapping: dict[int, str] = {}
-        page = 1
-        while page <= 10:
-            data, _ = await self._get_json(
-                endpoint, params={"page_size": 200, "page": page}
-            )
-            results = data.get("results", [])
-            if not isinstance(results, list):
-                break
-            for item in results:
-                if isinstance(item, dict) and "id" in item:
-                    mapping[int(item["id"])] = str(item.get("name", ""))
-            if not data.get("next"):
-                break
-            page += 1
-        return mapping
+        """Fetch all taxonomy entries (up to 10 pages) with monotonic TTL caching."""
+        ttl = self._config.taxonomy_cache_ttl_seconds
+        if ttl > 0:
+            cached = self._taxonomy_cache.get(endpoint)
+            if cached is not None and self._clock() < cached[0]:
+                return dict(cached[1])
+
+        lock = self._taxonomy_locks.setdefault(endpoint, asyncio.Lock())
+        async with lock:
+            if ttl > 0:
+                cached = self._taxonomy_cache.get(endpoint)
+                if cached is not None and self._clock() < cached[0]:
+                    return dict(cached[1])
+
+            mapping: dict[int, str] = {}
+            page = 1
+            while page <= 10:
+                data, _ = await self._get_json(
+                    endpoint, params={"page_size": 200, "page": page}
+                )
+                results = data.get("results", [])
+                if not isinstance(results, list):
+                    break
+                for item in results:
+                    if isinstance(item, dict) and "id" in item:
+                        mapping[int(item["id"])] = str(item.get("name", ""))
+                if not data.get("next"):
+                    break
+                page += 1
+
+            if ttl > 0:
+                self._taxonomy_cache[endpoint] = (self._clock() + ttl, dict(mapping))
+            return mapping
 
     def _allowed_tag_ids(self, tag_map: Mapping[int, str]) -> set[int]:
         if not self._config.allowed_tags:

@@ -89,6 +89,7 @@ def _make_config(
     *,
     allowed_tags: frozenset[str] = frozenset(),
     require_approval_token: bool = True,
+    taxonomy_cache_ttl_seconds: float = 60.0,
 ) -> PaperlessConfig:
     return PaperlessConfig(
         base_url=BASE_URL,
@@ -100,6 +101,7 @@ def _make_config(
         cache_dir=tmp_path / "pdf-cache",
         cache_ttl_minutes=60,
         max_pdf_bytes=1024 * 1024,
+        taxonomy_cache_ttl_seconds=taxonomy_cache_ttl_seconds,
     )
 
 
@@ -538,3 +540,65 @@ async def test_parallel_metadata_and_ocr_across_server_instances(tmp_path: Path)
         finally:
             await client_a.aclose()
             await client_b.aclose()
+
+
+@respx.mock
+async def test_taxonomy_cache_reuses_entries_until_ttl_expires(tmp_path: Path) -> None:
+    now = [100.0]
+
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        tags_route = router.get("/api/tags/").mock(
+            return_value=httpx.Response(200, json=TAGS_RESPONSE)
+        )
+        corrs_route = router.get("/api/correspondents/").mock(
+            return_value=httpx.Response(200, json=CORRESPONDENTS_RESPONSE)
+        )
+        types_route = router.get("/api/document_types/").mock(
+            return_value=httpx.Response(200, json=DOC_TYPES_RESPONSE)
+        )
+        router.get("/api/documents/").mock(
+            return_value=httpx.Response(200, json={"count": 1, "results": [TAX_DOC]})
+        )
+
+        cfg = _make_config(tmp_path, taxonomy_cache_ttl_seconds=60.0)
+        client = PaperlessReadOnlyClient(cfg, clock=lambda: now[0])
+        try:
+            # First search populates the taxonomy cache (1 call each).
+            await client.search_documents(query="CRA")
+            assert tags_route.call_count == 1
+            assert corrs_route.call_count == 1
+            assert types_route.call_count == 1
+
+            # Second search within TTL reuses cached maps (still 1 call each).
+            now[0] = 159.0
+            await client.search_documents(query="Tax")
+            assert tags_route.call_count == 1
+            assert corrs_route.call_count == 1
+            assert types_route.call_count == 1
+
+            # After TTL expires, maps refresh (2 calls each).
+            now[0] = 161.0
+            await client.search_documents(query="CRA")
+            assert tags_route.call_count == 2
+            assert corrs_route.call_count == 2
+            assert types_route.call_count == 2
+
+            # Explicit invalidation forces an immediate refresh (3 calls each).
+            client.invalidate_taxonomy_cache()
+            await client.search_documents(query="CRA")
+            assert tags_route.call_count == 3
+            assert corrs_route.call_count == 3
+            assert types_route.call_count == 3
+        finally:
+            await client.aclose()
+
+        # TTL=0 disables caching cleanly.
+        cfg_uncached = _make_config(tmp_path, taxonomy_cache_ttl_seconds=0.0)
+        uncached = PaperlessReadOnlyClient(cfg_uncached, clock=lambda: now[0])
+        try:
+            await uncached.search_documents(query="CRA")
+            await uncached.search_documents(query="CRA")
+            assert tags_route.call_count == 5
+        finally:
+            await uncached.aclose()

@@ -169,3 +169,28 @@ def test_from_env_rejects_missing_explicit_or_malformed_config_env(
                 "PAPERLESS_TOKEN_FILE": str(token_file),
             }
         )
+
+
+def test_from_env_parses_taxonomy_cache_ttl_and_rejects_negative(
+    tmp_path: Path,
+) -> None:
+    token_file = tmp_path / "api-token"
+    token_file.write_text("tok", encoding="utf-8")
+
+    cfg_zero = PaperlessConfig.from_env(
+        {
+            "PAPERLESS_URL": "https://paperless.example.com",
+            "PAPERLESS_TOKEN_FILE": str(token_file),
+            "PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS": "0",
+        }
+    )
+    assert cfg_zero.taxonomy_cache_ttl_seconds == 0.0
+
+    with pytest.raises(ConfigError, match="PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS"):
+        PaperlessConfig.from_env(
+            {
+                "PAPERLESS_URL": "https://paperless.example.com",
+                "PAPERLESS_TOKEN_FILE": str(token_file),
+                "PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS": "-5",
+            }
+        )

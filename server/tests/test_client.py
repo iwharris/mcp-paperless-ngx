@@ -895,6 +895,17 @@ async def test_inspect_config_failed_tasks_handles_list_and_truncates(
                         "result": "Duplicate document",
                         "acknowledged": False,
                     },
+                    {
+                        "id": 3,
+                        "task_id": "abc-3",
+                        "task_file_name": "ok.pdf",
+                        "date_created": "2026-12-21T10:00:00Z",
+                        "date_done": "2026-12-21T10:01:00Z",
+                        "type": "consume_file",
+                        "status": "SUCCESS",
+                        "result": "Success. New document id 101 created",
+                        "acknowledged": True,
+                    },
                 ],
             )
         )

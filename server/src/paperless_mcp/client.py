@@ -918,7 +918,7 @@ class PaperlessReadOnlyClient:
             "storage_paths": ("/api/storage_paths/", {"page_size": 200}, self._sanitize_storage_path, True),
             "custom_fields": ("/api/custom_fields/", {"page_size": 200}, self._sanitize_custom_field, True),
             "mail_rules": ("/api/mail_rules/", {"page_size": 200}, self._sanitize_mail_rule, True),
-            "failed_tasks": ("/api/tasks/", {"status": "FAILURE"}, self._sanitize_task, True),
+            "failed_tasks": ("/api/tasks/", None, self._sanitize_task, True),
         }
 
         section_results: dict[str, Any] = {}
@@ -958,10 +958,16 @@ class PaperlessReadOnlyClient:
                     if isinstance(item, dict)
                 ]
                 if sec == "failed_tasks":
+                    items = [
+                        t
+                        for t in items
+                        if str(t.get("status") or "").upper() == "FAILURE"
+                    ]
                     items.sort(
                         key=lambda t: str(t.get("date_done") or t.get("date_created") or ""),
                         reverse=True,
                     )
+                    total = len(items)
                     items = items[:50]
                 section_results[sec] = {
                     "available": True,

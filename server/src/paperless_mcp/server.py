@@ -167,6 +167,8 @@ def create_server(
     async def search_documents(
         query: str | None = None,
         tags: list[str | int] | str | None = None,
+        any_tags: list[str | int] | str | None = None,
+        exclude_tags: list[str | int] | str | None = None,
         correspondent: str | int | None = None,
         document_type: str | int | None = None,
         created_after: str | None = None,
@@ -178,12 +180,14 @@ def create_server(
     ) -> dict[str, Any]:
         """Stage 1 (headless): Search Paperless-ngx documents returning metadata ONLY (OCR content is stripped).
 
-        Use this quietly for multi-query discovery and deduplication before presenting a
-        curated shortlist to the user via open_paperless_browser or a Markdown table.
+        Supports AND ``tags``, OR ``any_tags``, and exclusion ``exclude_tags`` alongside
+        correspondent, document_type, date ranges, added_after, and ordering.
         """
         return await api_client.search_documents(
             query=query,
             tags=tags,
+            any_tags=any_tags,
+            exclude_tags=exclude_tags,
             correspondent=correspondent,
             document_type=document_type,
             created_after=created_after,
@@ -206,6 +210,8 @@ def create_server(
         reason: str | None = None,
         query: str | None = None,
         tags: list[str | int] | str | None = None,
+        any_tags: list[str | int] | str | None = None,
+        exclude_tags: list[str | int] | str | None = None,
         correspondent: str | int | None = None,
         document_type: str | int | None = None,
         created_after: str | None = None,
@@ -227,6 +233,8 @@ def create_server(
             listing = await api_client.search_documents(
                 query=query,
                 tags=tags,
+                any_tags=any_tags,
+                exclude_tags=exclude_tags,
                 correspondent=correspondent,
                 document_type=document_type,
                 created_after=created_after,
@@ -318,6 +326,8 @@ def create_server(
     async def app_search_documents(
         query: str | None = None,
         tags: list[str | int] | str | None = None,
+        any_tags: list[str | int] | str | None = None,
+        exclude_tags: list[str | int] | str | None = None,
         correspondent: str | int | None = None,
         document_type: str | int | None = None,
         created_after: str | None = None,
@@ -331,6 +341,8 @@ def create_server(
         return await api_client.search_documents(
             query=query,
             tags=tags,
+            any_tags=any_tags,
+            exclude_tags=exclude_tags,
             correspondent=correspondent,
             document_type=document_type,
             created_after=created_after,
@@ -365,17 +377,21 @@ def create_server(
         document_id: int,
         max_chars: int = 2500,
     ) -> dict[str, Any]:
-        """App-only human triage preview (hidden from model): returns metadata + short OCR snippet."""
+        """App-only human triage preview (hidden from model): returns metadata, thumbnail, and short OCR snippet."""
         clamped_max = max(1, min(10000, max_chars))
         metadata = await api_client.get_document_metadata(document_id)
         ocr = await api_client.get_document_ocr(
             document_id, offset=0, max_chars=clamped_max
+        )
+        thumbnail_data_url = await api_client.get_document_thumbnail_data_url(
+            document_id
         )
         return {
             "document": metadata,
             "ocr_snippet": ocr["content"],
             "total_chars": ocr["total_chars"],
             "truncated": ocr["truncated"],
+            "thumbnail_data_url": thumbnail_data_url,
             "base_url": cfg.base_url,
         }
 

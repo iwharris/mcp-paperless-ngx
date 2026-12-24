@@ -337,6 +337,13 @@ async def test_fastmcp_end_to_end_two_stage_approval_flow(tmp_path: Path) -> Non
         router.get("/api/documents/101/").mock(
             return_value=httpx.Response(200, json=TAX_DOC)
         )
+        router.get("/api/documents/101/thumb/").mock(
+            return_value=httpx.Response(
+                200,
+                content=b"RIFF\x00\x00\x00\x00WEBP",
+                headers={"Content-Type": "image/webp"},
+            )
+        )
         download_route = router.get("/api/documents/101/download/").mock(
             return_value=httpx.Response(
                 200,
@@ -419,13 +426,16 @@ async def test_fastmcp_end_to_end_two_stage_approval_flow(tmp_path: Path) -> Non
                 assert [d["id"] for d in curated_res.data["results"]] == [101]
                 assert "content" not in curated_res.data["results"][0]
 
-                # App-only human triage preview returns metadata + truncated OCR snippet.
+                # App-only human triage preview returns metadata + thumbnail + truncated OCR snippet.
                 preview_res = await mcp_client.call_tool(
                     "app_preview_document", {"document_id": 101, "max_chars": 21}
                 )
                 assert preview_res.data["document"]["id"] == 101
                 assert preview_res.data["ocr_snippet"] == "CONFIDENTIAL OCR BODY"
                 assert preview_res.data["truncated"] is True
+                assert preview_res.data["thumbnail_data_url"].startswith(
+                    "data:image/webp;base64,"
+                )
 
                 # Stage 1: search returns metadata without OCR content.
                 search_res = await mcp_client.call_tool(
@@ -812,3 +822,129 @@ async def test_admin_token_isolates_diagnostics_from_stage2_documents(
                 doc_route.calls[-1].request.headers["authorization"]
                 == "Token readonly-user-token"
             )
+
+
+@respx.mock
+async def test_search_documents_supports_any_tags_and_exclude_tags(
+    tmp_path: Path,
+) -> None:
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        _mock_taxonomy(router)
+        docs_route = router.get("/api/documents/").mock(
+            return_value=httpx.Response(
+                200, json={"count": 2, "results": [TAX_DOC, MEDICAL_DOC]}
+            )
+        )
+
+        # any_tags sets tags__id__in; exclude_tags sets tags__id__none AND filters client-side.
+        cfg = _make_config(tmp_path)
+        client = PaperlessReadOnlyClient(cfg)
+        try:
+            res = await client.search_documents(
+                any_tags=["Taxes", "Nonexistent"],
+                exclude_tags=["Medical", "AlsoNonexistent"],
+            )
+            params = docs_route.calls[-1].request.url.params
+            assert params["tags__id__in"] == "1"
+            assert params["tags__id__none"] == "3"
+            assert [d["id"] for d in res["results"]] == [101]
+        finally:
+            await client.aclose()
+
+        # When PAPERLESS_ALLOWED_TAGS is set, any_tags cannot widen it.
+        cfg_scoped = _make_config(tmp_path, allowed_tags=frozenset({"taxes"}))
+        scoped = PaperlessReadOnlyClient(cfg_scoped)
+        try:
+            res_blocked = await scoped.search_documents(any_tags=["Medical"])
+            assert res_blocked["count"] == 0
+            assert res_blocked["results"] == []
+        finally:
+            await scoped.aclose()
+
+
+@respx.mock
+async def test_inspect_config_failed_tasks_handles_list_and_truncates(
+    tmp_path: Path,
+) -> None:
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        router.get("/api/tasks/").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "task_id": "abc-1",
+                        "task_file_name": "older.pdf",
+                        "date_created": "2026-12-01T10:00:00Z",
+                        "date_done": "2026-12-01T10:01:00Z",
+                        "type": "consume_file",
+                        "status": "FAILURE",
+                        "result": "E" * 600,
+                        "acknowledged": False,
+                    },
+                    {
+                        "id": 2,
+                        "task_id": "abc-2",
+                        "task_file_name": "newer.pdf",
+                        "date_created": "2026-12-20T10:00:00Z",
+                        "date_done": "2026-12-20T10:01:00Z",
+                        "type": "consume_file",
+                        "status": "FAILURE",
+                        "result": "Duplicate document",
+                        "acknowledged": False,
+                    },
+                ],
+            )
+        )
+
+        cfg = _make_config(tmp_path)
+        client = PaperlessReadOnlyClient(cfg)
+        try:
+            res = await client.inspect_config(sections=["failed_tasks"])
+        finally:
+            await client.aclose()
+
+    ft = res["sections"]["failed_tasks"]
+    assert ft["available"] is True
+    assert ft["count"] == 2
+    assert [t["task_file_name"] for t in ft["results"]] == ["newer.pdf", "older.pdf"]
+    assert ft["results"][1]["result"].endswith("...")
+    assert len(ft["results"][1]["result"]) == 503
+
+
+@respx.mock
+async def test_thumbnail_graceful_fallback_on_missing_or_non_image(
+    tmp_path: Path,
+) -> None:
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        router.get("/api/tags/").mock(
+            return_value=httpx.Response(200, json=TAGS_RESPONSE)
+        )
+        router.get("/api/correspondents/").mock(
+            return_value=httpx.Response(200, json=CORRESPONDENTS_RESPONSE)
+        )
+        router.get("/api/document_types/").mock(
+            return_value=httpx.Response(200, json=DOC_TYPES_RESPONSE)
+        )
+        router.get("/api/documents/101/").mock(
+            return_value=httpx.Response(200, json=TAX_DOC)
+        )
+        router.get("/api/documents/101/thumb/").mock(
+            side_effect=[
+                httpx.Response(404),
+                httpx.Response(200, text="<html>not an image</html>", headers={"Content-Type": "text/html"}),
+                httpx.Response(200, content=b"\x89PNG" + b"0" * 100, headers={"Content-Type": "image/png"}),
+            ]
+        )
+
+        cfg = _make_config(tmp_path)
+        client = PaperlessReadOnlyClient(cfg)
+        try:
+            assert await client.get_document_thumbnail_data_url(101) is None
+            assert await client.get_document_thumbnail_data_url(101) is None
+            assert await client.get_document_thumbnail_data_url(101, max_bytes=16) is None
+        finally:
+            await client.aclose()

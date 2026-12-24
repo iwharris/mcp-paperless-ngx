@@ -19,12 +19,12 @@ A standalone, strictly read-only **Paperless-ngx** MCP server and global Antigra
 | Tool | Stage | Description |
 | :--- | :---: | :--- |
 | `paperless_health` | 1 | Connectivity probe, API version, document count, active tag allowlist, admin-token status |
-| `inspect_paperless_config` | 1 | Read-only snapshot of Paperless status, users (sanitized), groups, workflows, storage paths, custom fields, and mail rules; degrades gracefully on HTTP 403 |
+| `inspect_paperless_config` | 1 | Read-only snapshot of Paperless status, users (sanitized), groups, workflows, storage paths, custom fields, mail rules, and recent `failed_tasks`; degrades gracefully on HTTP 403 |
 | `inspect_object_permissions` | 1 | Queries `?full_perms=true` on documents, tags, correspondents, document types, storage paths, or workflows to diagnose ownership and sharing gaps |
 | `list_tags` | 1 | List tags with IDs and document counts (filtered by `PAPERLESS_ALLOWED_TAGS`) |
 | `list_correspondents` | 1 | List correspondents with IDs and document counts |
 | `list_document_types` | 1 | List document types with IDs and document counts |
-| `search_documents` | 1 | Headless metadata-only search (`query`, `tags`, `correspondent`, `document_type`, `created_after/before`, `added_after`, `ordering`; strips OCR `content`) |
+| `search_documents` | 1 | Headless metadata-only search (`query`, `tags`, `any_tags`, `exclude_tags`, `correspondent`, `document_type`, `created_after/before`, `added_after`, `ordering`; strips OCR `content`) |
 | `open_paperless_browser` | 1 | Opens/updates the interactive approval UI in the side pane or sidebar (`aux_pane` / `global`); accepts curated `document_ids` (+ `title`/`reason`) or search filters |
 | `get_document_metadata` | 1 | Single-document metadata + short-lived HMAC `preview_token` |
 | `get_document_ocr` | 2 | Paginated OCR text (requires `confirm=true` + valid `preview_token`) |

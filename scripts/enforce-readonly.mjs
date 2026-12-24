@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 export const ALLOWED_TOOLS = Object.freeze(
   new Set([
     "paperless_health",
+    "inspect_paperless_config",
+    "inspect_object_permissions",
     "list_tags",
     "list_correspondents",
     "list_document_types",

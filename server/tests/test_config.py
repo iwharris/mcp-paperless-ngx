@@ -194,3 +194,42 @@ def test_from_env_parses_taxonomy_cache_ttl_and_rejects_negative(
                 "PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS": "-5",
             }
         )
+
+
+def test_from_env_loads_optional_admin_token_file_and_hides_secret(
+    tmp_path: Path,
+) -> None:
+    token_file = tmp_path / "api-token"
+    token_file.write_text("readonly-tok", encoding="utf-8")
+    admin_file = tmp_path / "admin-token"
+    admin_file.write_text("admin-diag-secret\n", encoding="utf-8")
+
+    cfg_basic = PaperlessConfig.from_env(
+        {
+            "PAPERLESS_URL": "https://paperless.example.com",
+            "PAPERLESS_TOKEN_FILE": str(token_file),
+        }
+    )
+    assert cfg_basic.has_admin_token is False
+    assert cfg_basic.admin_token is None
+
+    cfg_admin = PaperlessConfig.from_env(
+        {
+            "PAPERLESS_URL": "https://paperless.example.com",
+            "PAPERLESS_TOKEN_FILE": str(token_file),
+            "PAPERLESS_ADMIN_TOKEN_FILE": str(admin_file),
+        }
+    )
+    assert cfg_admin.has_admin_token is True
+    assert cfg_admin.admin_token == "admin-diag-secret"
+    assert "admin-diag-secret" not in repr(cfg_admin)
+    assert "admin-diag-secret" not in str(cfg_admin)
+
+    with pytest.raises(ConfigError, match="PAPERLESS_ADMIN_TOKEN_FILE"):
+        PaperlessConfig.from_env(
+            {
+                "PAPERLESS_URL": "https://paperless.example.com",
+                "PAPERLESS_TOKEN_FILE": str(token_file),
+                "PAPERLESS_ADMIN_TOKEN_FILE": str(tmp_path / "missing-admin-token"),
+            }
+        )

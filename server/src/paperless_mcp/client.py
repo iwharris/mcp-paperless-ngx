@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any
@@ -58,6 +59,7 @@ INSPECT_CONFIG_SECTIONS: tuple[str, ...] = (
     "storage_paths",
     "custom_fields",
     "mail_rules",
+    "failed_tasks",
 )
 
 OBJECT_PERMISSION_ENDPOINTS: dict[str, str] = {
@@ -315,8 +317,15 @@ class PaperlessReadOnlyClient:
         self,
         tags: Sequence[str | int] | str,
         tag_map: Mapping[int, str],
+        *,
+        require_all_match: bool = True,
     ) -> list[int] | None:
-        """Resolve requested tags to IDs; returns None if any requested tag cannot be matched."""
+        """Resolve requested tags to IDs.
+
+        When ``require_all_match`` is True (AND semantics), returns None if any tag
+        cannot be matched. When False (OR / exclusion semantics), returns only the
+        matched IDs (possibly empty).
+        """
         items: list[str | int]
         if isinstance(tags, str):
             items = [part.strip() for part in tags.split(",") if part.strip()]
@@ -324,11 +333,16 @@ class PaperlessReadOnlyClient:
             items = list(tags)
 
         resolved: list[int] = []
+        seen: set[int] = set()
         for item in items:
             tag_id = self._resolve_single_taxonomy_filter(item, tag_map)
             if tag_id is None:
-                return None
-            resolved.append(tag_id)
+                if require_all_match:
+                    return None
+                continue
+            if tag_id not in seen:
+                seen.add(tag_id)
+                resolved.append(tag_id)
         return resolved
 
     async def health(self) -> dict[str, Any]:
@@ -366,6 +380,8 @@ class PaperlessReadOnlyClient:
         *,
         query: str | None = None,
         tags: Sequence[str | int] | str | None = None,
+        any_tags: Sequence[str | int] | str | None = None,
+        exclude_tags: Sequence[str | int] | str | None = None,
         correspondent: str | int | None = None,
         document_type: str | int | None = None,
         created_after: str | None = None,
@@ -408,12 +424,30 @@ class PaperlessReadOnlyClient:
             "page_size": clamped_limit,
         }
 
+        allowed_ids: set[int] | None = None
         if self._config.allowed_tags:
             allowed_ids = self._allowed_tag_ids(tag_map)
             if not allowed_ids:
                 # Fail closed: none of the configured allowed tags exist in Paperless.
                 return empty_response
-            params["tags__id__in"] = ",".join(str(tid) for tid in sorted(allowed_ids))
+
+        effective_in_ids: set[int] | None = set(allowed_ids) if allowed_ids is not None else None
+        if any_tags is not None and any_tags != "" and any_tags != []:
+            resolved_any = self._resolve_tag_filters(
+                any_tags, tag_map, require_all_match=False
+            )
+            if not resolved_any:
+                return empty_response
+            any_set = set(resolved_any)
+            if effective_in_ids is not None:
+                effective_in_ids &= any_set
+                if not effective_in_ids:
+                    return empty_response
+            else:
+                effective_in_ids = any_set
+
+        if effective_in_ids is not None:
+            params["tags__id__in"] = ",".join(str(tid) for tid in sorted(effective_in_ids))
 
         if query and query.strip():
             params["query"] = query.strip()
@@ -423,6 +457,17 @@ class PaperlessReadOnlyClient:
             if not resolved_tags:
                 return empty_response
             params["tags__id__all"] = ",".join(str(tid) for tid in resolved_tags)
+
+        excluded_tag_ids: set[int] = set()
+        if exclude_tags is not None and exclude_tags != "" and exclude_tags != []:
+            resolved_exclude = self._resolve_tag_filters(
+                exclude_tags, tag_map, require_all_match=False
+            )
+            if resolved_exclude:
+                excluded_tag_ids = set(resolved_exclude)
+                params["tags__id__none"] = ",".join(
+                    str(tid) for tid in sorted(excluded_tag_ids)
+                )
 
         if correspondent is not None and str(correspondent).strip() != "":
             corr_id = self._resolve_single_taxonomy_filter(
@@ -464,6 +509,13 @@ class PaperlessReadOnlyClient:
             if not self._doc_is_allowed(raw_doc, tag_map):
                 filtered_out += 1
                 continue
+            if excluded_tag_ids:
+                raw_tag_ids = {
+                    int(tid) for tid in (raw_doc.get("tags") or []) if isinstance(tid, int)
+                }
+                if raw_tag_ids & excluded_tag_ids:
+                    filtered_out += 1
+                    continue
             sanitized_results.append(
                 self._sanitize_document_metadata(
                     raw_doc,
@@ -630,13 +682,50 @@ class PaperlessReadOnlyClient:
         except httpx.HTTPError as exc:
             raise PaperlessError(f"Failed to download PDF from Paperless-ngx: {exc}") from exc
 
-    async def _try_get_json(
+    async def get_document_thumbnail_data_url(
+        self,
+        document_id: int,
+        *,
+        max_bytes: int = 512 * 1024,
+    ) -> str | None:
+        """Fetch a document's thumbnail as a base64 ``data:image/...`` URL (app-only preview).
+
+        Returns None gracefully if the thumbnail is unavailable, non-image, or exceeds max_bytes.
+        """
+        await self._fetch_authorized_document(document_id)
+        path = f"/api/documents/{document_id}/thumb/"
+        self._assert_read_only("GET", path)
+        try:
+            response = await self._http.request(
+                "GET",
+                path,
+                headers={"Accept": "image/webp, image/png, image/jpeg, image/*"},
+            )
+        except httpx.HTTPError:
+            return None
+
+        if not (200 <= response.status_code < 300):
+            return None
+
+        raw_content_type = response.headers.get("content-type", "image/webp")
+        mime_type = raw_content_type.split(";", 1)[0].strip().lower()
+        if not mime_type.startswith("image/"):
+            return None
+
+        data = response.content
+        if not data or len(data) > max_bytes:
+            return None
+
+        encoded = base64.b64encode(data).decode("ascii")
+        return f"data:{mime_type};base64,{encoded}"
+
+    async def _try_get_json_any(
         self,
         path: str,
         *,
         params: Mapping[str, Any] | None = None,
-    ) -> tuple[bool, int, dict[str, Any] | None]:
-        """GET JSON with graceful degradation on HTTP 401/403/404 for diagnostic probes."""
+    ) -> tuple[bool, int, Any]:
+        """GET JSON (dict or list) with graceful degradation on HTTP 401/403/404."""
         self._assert_read_only("GET", path)
         try:
             response = await self._http.request("GET", path, params=params)
@@ -651,6 +740,20 @@ class PaperlessReadOnlyClient:
             data = response.json()
         except ValueError as exc:
             raise PaperlessError("Paperless-ngx returned non-JSON data.") from exc
+        if not isinstance(data, (dict, list)):
+            raise PaperlessError("Unexpected JSON payload from Paperless-ngx.")
+        return True, status, data
+
+    async def _try_get_json(
+        self,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> tuple[bool, int, dict[str, Any] | None]:
+        """GET JSON dict with graceful degradation on HTTP 401/403/404 for diagnostic probes."""
+        ok, status, data = await self._try_get_json_any(path, params=params)
+        if not ok or data is None:
+            return False, status, None
         if not isinstance(data, dict):
             raise PaperlessError("Unexpected JSON payload from Paperless-ngx.")
         return True, status, data
@@ -766,6 +869,23 @@ class PaperlessReadOnlyClient:
             "assign_document_type": raw.get("assign_document_type"),
         }
 
+    @staticmethod
+    def _sanitize_task(raw: Mapping[str, Any]) -> dict[str, Any]:
+        result_text = raw.get("result")
+        if isinstance(result_text, str) and len(result_text) > 500:
+            result_text = result_text[:500] + "..."
+        return {
+            "id": raw.get("id"),
+            "task_id": raw.get("task_id"),
+            "task_file_name": raw.get("task_file_name"),
+            "date_created": raw.get("date_created"),
+            "date_done": raw.get("date_done"),
+            "type": raw.get("type"),
+            "status": raw.get("status"),
+            "result": result_text,
+            "acknowledged": raw.get("acknowledged"),
+        }
+
     async def inspect_config(
         self, *, sections: Sequence[str] | None = None
     ) -> dict[str, Any]:
@@ -798,6 +918,7 @@ class PaperlessReadOnlyClient:
             "storage_paths": ("/api/storage_paths/", {"page_size": 200}, self._sanitize_storage_path, True),
             "custom_fields": ("/api/custom_fields/", {"page_size": 200}, self._sanitize_custom_field, True),
             "mail_rules": ("/api/mail_rules/", {"page_size": 200}, self._sanitize_mail_rule, True),
+            "failed_tasks": ("/api/tasks/", None, self._sanitize_task, True),
         }
 
         section_results: dict[str, Any] = {}
@@ -806,7 +927,7 @@ class PaperlessReadOnlyClient:
 
         for sec in requested:
             endpoint, params, sanitizer, is_list = section_specs[sec]
-            ok, status_code, payload = await self._try_get_json(endpoint, params=params)
+            ok, status_code, payload = await self._try_get_json_any(endpoint, params=params)
             if not ok or payload is None:
                 if status_code in {401, 403}:
                     missing_permissions.append(sec)
@@ -825,21 +946,38 @@ class PaperlessReadOnlyClient:
 
             available_sections.append(sec)
             if is_list:
-                raw_items = payload.get("results", [])
+                if isinstance(payload, list):
+                    raw_items = payload
+                    total = len(raw_items)
+                else:
+                    raw_items = payload.get("results", [])
+                    total = int(payload.get("count", len(raw_items) if isinstance(raw_items, list) else 0))
                 items = [
                     sanitizer(item)
                     for item in (raw_items if isinstance(raw_items, list) else [])
                     if isinstance(item, dict)
                 ]
+                if sec == "failed_tasks":
+                    items = [
+                        t
+                        for t in items
+                        if str(t.get("status") or "").upper() == "FAILURE"
+                    ]
+                    items.sort(
+                        key=lambda t: str(t.get("date_done") or t.get("date_created") or ""),
+                        reverse=True,
+                    )
+                    total = len(items)
+                    items = items[:50]
                 section_results[sec] = {
                     "available": True,
-                    "count": int(payload.get("count", len(items))),
+                    "count": total,
                     "results": items,
                 }
             else:
                 section_results[sec] = {
                     "available": True,
-                    "data": sanitizer(payload),
+                    "data": sanitizer(payload if isinstance(payload, dict) else {}),
                 }
 
         return {

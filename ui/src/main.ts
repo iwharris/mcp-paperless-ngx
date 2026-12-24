@@ -44,6 +44,7 @@ interface PreviewPayload {
   ocr_snippet: string;
   total_chars: number;
   truncated: boolean;
+  thumbnail_data_url?: string | null;
   base_url?: string;
 }
 
@@ -610,7 +611,13 @@ function renderActionBar(): HTMLElement | null {
 
 function renderPreviewCard(): HTMLElement | null {
   if (!state.preview) return null;
-  const { document: doc, ocr_snippet: snippet, total_chars: totalChars, truncated } = state.preview;
+  const {
+    document: doc,
+    ocr_snippet: snippet,
+    total_chars: totalChars,
+    truncated,
+    thumbnail_data_url: thumbUrl,
+  } = state.preview;
 
   const card = el("section", "preview-card");
   const header = el("div", "preview-header");
@@ -674,12 +681,21 @@ function renderPreviewCard(): HTMLElement | null {
   header.appendChild(actions);
   card.appendChild(header);
 
+  const body = el("div", "preview-body");
+  if (typeof thumbUrl === "string" && thumbUrl.startsWith("data:image/")) {
+    const img = el("img", "preview-thumb");
+    img.src = thumbUrl;
+    img.alt = `Thumbnail preview for document #${doc.id}`;
+    body.appendChild(img);
+  }
+
   const pre = el(
     "pre",
     "preview-ocr",
     snippet.trim() ? snippet : "(No OCR text stored for this document.)"
   );
-  card.appendChild(pre);
+  body.appendChild(pre);
+  card.appendChild(body);
 
   return card;
 }

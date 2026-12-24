@@ -25,6 +25,7 @@ The Paperless-ngx web UI remains the primary interface for managing documents. T
 
 - [x] **CI workflow:** GitHub Actions workflow running `uv run pytest`, `node --test server/tests/test_hook.mjs`, manifest checks, and UI bundle freshness checks on pushes and pull requests.
 - [x] **Taxonomy TTL cache:** In-memory monotonic TTL cache (`PAPERLESS_TAXONOMY_CACHE_TTL_SECONDS`, default `60s`) for tag/correspondent/document-type lookup maps.
+- [x] **Optional privileged read-only introspection:** `inspect_paperless_config` and `inspect_object_permissions` with graceful HTTP 403 degradation and optional `PAPERLESS_ADMIN_TOKEN_FILE` isolated from Stage 2 document retrieval.
 - [ ] **Richer search filters:** Support `exclude_tags` (`tags__id__none`) and `any_tags` (`tags__id__in`) alongside AND `tags`.
 - [ ] **Token-file permission check in `paperless_health`:** Emit a non-fatal warning if `PAPERLESS_TOKEN_FILE` is looser than `0600`.
 - [ ] **Optional single-use `preview_token` mode:** Track consumed nonces in memory if one-shot replay prevention is desired beyond the 10-minute HMAC TTL.

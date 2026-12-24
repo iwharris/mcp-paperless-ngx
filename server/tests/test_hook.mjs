@@ -29,8 +29,8 @@ function runHookCli(stdinText) {
   return parsed;
 }
 
-test("allows all 9 model-callable read-only tools via call_mcp_tool", () => {
-  assert.equal(ALLOWED_TOOLS.size, 9);
+test("allows all 11 model-callable read-only tools via call_mcp_tool", () => {
+  assert.equal(ALLOWED_TOOLS.size, 11);
   for (const toolName of ALLOWED_TOOLS) {
     const res = evaluatePreToolUse({
       toolCall: {

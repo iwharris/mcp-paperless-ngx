@@ -41,6 +41,7 @@ Only after the user approves specific document ID(s):
 
 If results return raw IDs (`tag:<id>`, `correspondent:<id>`, `document_type:<id>`) or `list_tags` / `list_correspondents` / `list_document_types` appear incomplete even though the read-only user/group has **View** permissions for `Document`, `Tag`, `Correspondent`, and `DocumentType`:
 
+- **Diagnose directly (if expanded permissions are available):** Call `inspect_object_permissions(object_type="correspondent")` (or `"tag"`, `"document_type"`, `"document"`) and `inspect_paperless_config(sections=["users", "groups", "workflows"])` to pinpoint which objects lack shared View groups or have restrictive owners. If the active token lacks permission for a section, those tools report `available: false` cleanly and explain that the user can either grant view permissions or configure an optional `PAPERLESS_ADMIN_TOKEN_FILE`.
 - **Cause:** Paperless-ngx enforces **object-level ownership** on top of group-level `View`. Items owned by an admin user without shared View permissions are filtered out by the API.
 - **Fix existing items:** In the Paperless-ngx Web UI, bulk-select items in **Tags**, **Correspondents**, and **Document Types**, click **Permissions**, and add the read-only group under **View → Groups** (or clear **Owner** to **Not assigned**).
 - **Fix newly created metadata going forward:** In the admin user's **Settings → Permissions → Default Permissions**, add the read-only group to **View → Groups** (or leave **Default Owner** blank).

@@ -57,12 +57,19 @@ def create_server(
     *,
     config: PaperlessConfig | None = None,
     client: PaperlessReadOnlyClient | None = None,
+    admin_client: PaperlessReadOnlyClient | None = None,
     approvals: ApprovalTokenManager | None = None,
     cache: PdfDownloadCache | None = None,
 ) -> FastMCP:
     """Build and wire the strictly read-only FastMCP server and MCP App UI."""
     cfg = config if config is not None else PaperlessConfig.from_env()
     api_client = client if client is not None else PaperlessReadOnlyClient(cfg)
+    if admin_client is not None:
+        diag_client = admin_client
+    elif cfg.admin_token is not None:
+        diag_client = PaperlessReadOnlyClient(cfg, token_override=cfg.admin_token)
+    else:
+        diag_client = api_client
     approval_mgr = (
         approvals
         if approvals is not None
@@ -105,6 +112,37 @@ def create_server(
     async def paperless_health() -> dict[str, Any]:
         """Stage 1: Check Paperless-ngx connectivity, API version, document count, and active tag allowlist."""
         return await api_client.health()
+
+    @mcp.tool(name="inspect_paperless_config", annotations=READ_ONLY_ANNOTATIONS)
+    async def inspect_paperless_config(
+        sections: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Stage 1 (read-only diagnostics): Inspect Paperless-ngx system status, users, groups, workflows, storage paths, custom fields, and mail rules.
+
+        Uses PAPERLESS_ADMIN_TOKEN_FILE if configured, otherwise the primary read-only token.
+        Gracefully reports missing permissions per section on HTTP 403.
+        """
+        return await diag_client.inspect_config(sections=sections)
+
+    @mcp.tool(name="inspect_object_permissions", annotations=READ_ONLY_ANNOTATIONS)
+    async def inspect_object_permissions(
+        object_type: Literal[
+            "document",
+            "tag",
+            "correspondent",
+            "document_type",
+            "storage_path",
+            "workflow",
+        ],
+        object_id: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Stage 1 (read-only diagnostics): Inspect object owners and view/change permissions (?full_perms=true) to debug Paperless-ngx visibility gaps."""
+        return await diag_client.inspect_object_permissions(
+            object_type=object_type,
+            object_id=object_id,
+            limit=limit,
+        )
 
     @mcp.tool(name="list_tags", annotations=READ_ONLY_ANNOTATIONS)
     async def list_tags(limit: int = 100) -> list[dict[str, Any]]:

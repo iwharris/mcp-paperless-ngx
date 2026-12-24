@@ -50,6 +50,25 @@ ALLOWED_ORDERINGS = frozenset(
     }
 )
 
+INSPECT_CONFIG_SECTIONS: tuple[str, ...] = (
+    "status",
+    "users",
+    "groups",
+    "workflows",
+    "storage_paths",
+    "custom_fields",
+    "mail_rules",
+)
+
+OBJECT_PERMISSION_ENDPOINTS: dict[str, str] = {
+    "document": "/api/documents/",
+    "tag": "/api/tags/",
+    "correspondent": "/api/correspondents/",
+    "document_type": "/api/document_types/",
+    "storage_path": "/api/storage_paths/",
+    "workflow": "/api/workflows/",
+}
+
 
 class PaperlessError(RuntimeError):
     """Base error raised for Paperless-ngx API interactions."""
@@ -80,19 +99,22 @@ class PaperlessReadOnlyClient:
         *,
         http_client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.monotonic,
+        token_override: str | None = None,
     ) -> None:
         self._config = config
         self._clock = clock
+        self._using_admin_token = token_override is not None
         self._taxonomy_cache: dict[str, tuple[float, dict[int, str]]] = {}
         self._taxonomy_locks: dict[str, asyncio.Lock] = {}
         self._owns_client = http_client is None
+        active_token = token_override if token_override is not None else config.token
         self._http = (
             http_client
             if http_client is not None
             else httpx.AsyncClient(
                 base_url=config.base_url,
                 headers={
-                    "Authorization": f"Token {config.token}",
+                    "Authorization": f"Token {active_token}",
                     "Accept": "application/json",
                 },
                 verify=config.verify_ssl,
@@ -320,6 +342,7 @@ class PaperlessReadOnlyClient:
             "document_count": int(data.get("count", 0)),
             "allowed_tags": sorted(self._config.allowed_tags),
             "require_approval_token": self._config.require_approval_token,
+            "admin_token_configured": self._config.has_admin_token,
         }
 
     async def list_tags(self, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -606,3 +629,399 @@ class PaperlessReadOnlyClient:
                 return await cache.save_async_stream(_iter_chunks())
         except httpx.HTTPError as exc:
             raise PaperlessError(f"Failed to download PDF from Paperless-ngx: {exc}") from exc
+
+    async def _try_get_json(
+        self,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> tuple[bool, int, dict[str, Any] | None]:
+        """GET JSON with graceful degradation on HTTP 401/403/404 for diagnostic probes."""
+        self._assert_read_only("GET", path)
+        try:
+            response = await self._http.request("GET", path, params=params)
+        except httpx.HTTPError as exc:
+            raise PaperlessError(f"Failed to contact Paperless-ngx: {exc}") from exc
+
+        status = response.status_code
+        if status in {401, 403, 404}:
+            return False, status, None
+        self._raise_for_status(response)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise PaperlessError("Paperless-ngx returned non-JSON data.") from exc
+        if not isinstance(data, dict):
+            raise PaperlessError("Unexpected JSON payload from Paperless-ngx.")
+        return True, status, data
+
+    @staticmethod
+    def _sanitize_status(raw: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: raw.get(key)
+            for key in (
+                "pngx_version",
+                "server_os",
+                "install_type",
+                "storage",
+                "database",
+                "tasks",
+            )
+            if key in raw
+        }
+
+    @staticmethod
+    def _sanitize_user(raw: Mapping[str, Any]) -> dict[str, Any]:
+        user_perms = raw.get("user_permissions")
+        return {
+            "id": raw.get("id"),
+            "username": raw.get("username"),
+            "is_active": raw.get("is_active"),
+            "is_staff": raw.get("is_staff"),
+            "is_superuser": raw.get("is_superuser"),
+            "groups": list(raw.get("groups") or []),
+            "user_permissions_count": len(user_perms) if isinstance(user_perms, list) else 0,
+        }
+
+    @staticmethod
+    def _sanitize_group(raw: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": raw.get("id"),
+            "name": raw.get("name"),
+            "permissions": list(raw.get("permissions") or []),
+        }
+
+    @staticmethod
+    def _sanitize_workflow(raw: Mapping[str, Any]) -> dict[str, Any]:
+        raw_triggers = raw.get("triggers") if isinstance(raw.get("triggers"), list) else []
+        raw_actions = raw.get("actions") if isinstance(raw.get("actions"), list) else []
+        triggers = [
+            {
+                "type": t.get("type"),
+                "sources": t.get("sources"),
+                "filter_filename": t.get("filter_filename"),
+                "filter_path": t.get("filter_path"),
+            }
+            for t in raw_triggers
+            if isinstance(t, dict)
+        ]
+        actions = [
+            {
+                "type": a.get("type"),
+                "assign_owner": a.get("assign_owner"),
+                "assign_view_users": a.get("assign_view_users"),
+                "assign_view_groups": a.get("assign_view_groups"),
+                "assign_change_users": a.get("assign_change_users"),
+                "assign_change_groups": a.get("assign_change_groups"),
+                "assign_tags": a.get("assign_tags"),
+                "assign_correspondent": a.get("assign_correspondent"),
+                "assign_document_type": a.get("assign_document_type"),
+            }
+            for a in raw_actions
+            if isinstance(a, dict)
+        ]
+        return {
+            "id": raw.get("id"),
+            "name": raw.get("name"),
+            "order": raw.get("order"),
+            "enabled": raw.get("enabled"),
+            "triggers_count": len(triggers),
+            "actions_count": len(actions),
+            "triggers": triggers,
+            "actions": actions,
+        }
+
+    @staticmethod
+    def _sanitize_storage_path(raw: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": raw.get("id"),
+            "name": raw.get("name"),
+            "path": raw.get("path"),
+            "document_count": raw.get("document_count"),
+            "owner": raw.get("owner"),
+        }
+
+    @staticmethod
+    def _sanitize_custom_field(raw: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": raw.get("id"),
+            "name": raw.get("name"),
+            "data_type": raw.get("data_type"),
+            "document_count": raw.get("document_count"),
+        }
+
+    @staticmethod
+    def _sanitize_mail_rule(raw: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": raw.get("id"),
+            "name": raw.get("name"),
+            "order": raw.get("order"),
+            "enabled": raw.get("enabled"),
+            "account": raw.get("account"),
+            "folder": raw.get("folder"),
+            "action": raw.get("action"),
+            "assign_owner": raw.get("assign_owner"),
+            "assign_tags": raw.get("assign_tags"),
+            "assign_correspondent": raw.get("assign_correspondent"),
+            "assign_document_type": raw.get("assign_document_type"),
+        }
+
+    async def inspect_config(
+        self, *, sections: Sequence[str] | None = None
+    ) -> dict[str, Any]:
+        """Read-only Paperless-ngx configuration & capability introspection.
+
+        Gracefully degrades per section on HTTP 401/403/404 so basic read-only accounts
+        still get a clear capability report without failing.
+        """
+        if sections is None or len(sections) == 0:
+            requested = list(INSPECT_CONFIG_SECTIONS)
+        else:
+            requested = []
+            seen: set[str] = set()
+            for raw_sec in sections:
+                sec = str(raw_sec).strip().lower()
+                if sec not in INSPECT_CONFIG_SECTIONS:
+                    raise ValueError(
+                        f"Unsupported section {raw_sec!r}. Allowed sections: "
+                        f"{', '.join(INSPECT_CONFIG_SECTIONS)}."
+                    )
+                if sec not in seen:
+                    seen.add(sec)
+                    requested.append(sec)
+
+        section_specs: dict[str, tuple[str, dict[str, Any] | None, Any, bool]] = {
+            "status": ("/api/status/", None, self._sanitize_status, False),
+            "users": ("/api/users/", {"page_size": 200}, self._sanitize_user, True),
+            "groups": ("/api/groups/", {"page_size": 200}, self._sanitize_group, True),
+            "workflows": ("/api/workflows/", {"page_size": 200}, self._sanitize_workflow, True),
+            "storage_paths": ("/api/storage_paths/", {"page_size": 200}, self._sanitize_storage_path, True),
+            "custom_fields": ("/api/custom_fields/", {"page_size": 200}, self._sanitize_custom_field, True),
+            "mail_rules": ("/api/mail_rules/", {"page_size": 200}, self._sanitize_mail_rule, True),
+        }
+
+        section_results: dict[str, Any] = {}
+        available_sections: list[str] = []
+        missing_permissions: list[str] = []
+
+        for sec in requested:
+            endpoint, params, sanitizer, is_list = section_specs[sec]
+            ok, status_code, payload = await self._try_get_json(endpoint, params=params)
+            if not ok or payload is None:
+                if status_code in {401, 403}:
+                    missing_permissions.append(sec)
+                    reason = (
+                        f"HTTP {status_code}: current Paperless token lacks view permission "
+                        f"for '{sec}'. Grant view permission or configure PAPERLESS_ADMIN_TOKEN_FILE."
+                    )
+                else:
+                    reason = f"HTTP {status_code}: endpoint '{endpoint}' not available on this server."
+                section_results[sec] = {
+                    "available": False,
+                    "status_code": status_code,
+                    "reason": reason,
+                }
+                continue
+
+            available_sections.append(sec)
+            if is_list:
+                raw_items = payload.get("results", [])
+                items = [
+                    sanitizer(item)
+                    for item in (raw_items if isinstance(raw_items, list) else [])
+                    if isinstance(item, dict)
+                ]
+                section_results[sec] = {
+                    "available": True,
+                    "count": int(payload.get("count", len(items))),
+                    "results": items,
+                }
+            else:
+                section_results[sec] = {
+                    "available": True,
+                    "data": sanitizer(payload),
+                }
+
+        return {
+            "base_url": self._config.base_url,
+            "using_admin_token": self._using_admin_token,
+            "available_sections": available_sections,
+            "missing_permissions": missing_permissions,
+            "sections": section_results,
+            "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        }
+
+    async def _try_load_identity_maps(self) -> tuple[dict[int, str], dict[int, str]]:
+        """Best-effort resolve user IDs -> usernames and group IDs -> group names."""
+        user_map: dict[int, str] = {}
+        group_map: dict[int, str] = {}
+
+        ok_u, _, users_data = await self._try_get_json("/api/users/", params={"page_size": 200})
+        if ok_u and users_data and isinstance(users_data.get("results"), list):
+            for u in users_data["results"]:
+                if isinstance(u, dict) and isinstance(u.get("id"), int):
+                    user_map[u["id"]] = str(u.get("username") or f"user:{u['id']}")
+
+        ok_g, _, groups_data = await self._try_get_json("/api/groups/", params={"page_size": 200})
+        if ok_g and groups_data and isinstance(groups_data.get("results"), list):
+            for g in groups_data["results"]:
+                if isinstance(g, dict) and isinstance(g.get("id"), int):
+                    group_map[g["id"]] = str(g.get("name") or f"group:{g['id']}")
+
+        return user_map, group_map
+
+    async def inspect_object_permissions(
+        self,
+        *,
+        object_type: str,
+        object_id: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Inspect object ownership and full_perms (view/change users & groups) read-only."""
+        normalized_type = object_type.strip().lower()
+        if normalized_type not in OBJECT_PERMISSION_ENDPOINTS:
+            raise ValueError(
+                f"Unsupported object_type {object_type!r}. Allowed values: "
+                f"{', '.join(OBJECT_PERMISSION_ENDPOINTS)}."
+            )
+        if object_id is not None and (
+            not isinstance(object_id, int) or isinstance(object_id, bool) or object_id <= 0
+        ):
+            raise ValueError("object_id must be a positive integer.")
+
+        clamped_limit = _clamp_int(limit, minimum=1, maximum=200)
+        endpoint = OBJECT_PERMISSION_ENDPOINTS[normalized_type]
+        user_map, group_map = await self._try_load_identity_maps()
+
+        tag_map: dict[int, str] | None = None
+        if normalized_type == "document" and self._config.allowed_tags:
+            tag_map = await self._fetch_all_taxonomy_map("/api/tags/")
+
+        if object_id is not None:
+            ok, status_code, payload = await self._try_get_json(
+                f"{endpoint}{object_id}/", params={"full_perms": "true"}
+            )
+            if not ok or payload is None:
+                if status_code == 404:
+                    raise DocumentNotFoundError(
+                        f"{normalized_type} {object_id} not found."
+                    )
+                return {
+                    "available": False,
+                    "object_type": normalized_type,
+                    "object_id": object_id,
+                    "using_admin_token": self._using_admin_token,
+                    "status_code": status_code,
+                    "reason": (
+                        f"HTTP {status_code}: current Paperless token cannot view "
+                        f"permissions for {normalized_type} {object_id}."
+                    ),
+                }
+            if tag_map is not None and not self._doc_is_allowed(payload, tag_map):
+                raise AccessDeniedError(
+                    f"Document {object_id} is blocked by PAPERLESS_ALLOWED_TAGS policy."
+                )
+            raw_items = [payload]
+            total_count = 1
+        else:
+            ok, status_code, payload = await self._try_get_json(
+                endpoint, params={"full_perms": "true", "page_size": clamped_limit}
+            )
+            if not ok or payload is None:
+                return {
+                    "available": False,
+                    "object_type": normalized_type,
+                    "using_admin_token": self._using_admin_token,
+                    "status_code": status_code,
+                    "reason": (
+                        f"HTTP {status_code}: current Paperless token lacks view permission "
+                        f"for '{normalized_type}'."
+                    ),
+                }
+            results = payload.get("results", [])
+            raw_items = [item for item in (results if isinstance(results, list) else []) if isinstance(item, dict)]
+            if tag_map is not None:
+                raw_items = [item for item in raw_items if self._doc_is_allowed(item, tag_map)]
+            total_count = int(payload.get("count", len(raw_items)))
+
+        def _resolve_ids(ids: Any, lookup: Mapping[int, str], prefix: str) -> list[str]:
+            if not isinstance(ids, list):
+                return []
+            return [lookup.get(int(i), f"{prefix}:{i}") for i in ids if isinstance(i, int)]
+
+        items: list[dict[str, Any]] = []
+        unowned_count = 0
+        without_shared_view_count = 0
+        owned_by: dict[str, int] = {}
+
+        for raw in raw_items:
+            owner_id = raw.get("owner") if isinstance(raw.get("owner"), int) else None
+            owner_label = (
+                user_map.get(owner_id, f"user:{owner_id}") if owner_id is not None else None
+            )
+            if owner_id is None:
+                unowned_count += 1
+            else:
+                key = owner_label or f"user:{owner_id}"
+                owned_by[key] = owned_by.get(key, 0) + 1
+
+            raw_perms = raw.get("permissions")
+            has_full_perms = isinstance(raw_perms, dict)
+            view_block = raw_perms.get("view", {}) if isinstance(raw_perms, dict) else {}
+            change_block = raw_perms.get("change", {}) if isinstance(raw_perms, dict) else {}
+            view_users = _resolve_ids(
+                view_block.get("users") if isinstance(view_block, dict) else [],
+                user_map,
+                "user",
+            )
+            view_groups = _resolve_ids(
+                view_block.get("groups") if isinstance(view_block, dict) else [],
+                group_map,
+                "group",
+            )
+            change_users = _resolve_ids(
+                change_block.get("users") if isinstance(change_block, dict) else [],
+                user_map,
+                "user",
+            )
+            change_groups = _resolve_ids(
+                change_block.get("groups") if isinstance(change_block, dict) else [],
+                group_map,
+                "group",
+            )
+
+            if owner_id is not None and not view_users and not view_groups:
+                without_shared_view_count += 1
+
+            label = raw.get("title") if normalized_type == "document" else raw.get("name")
+            entry: dict[str, Any] = {
+                "id": raw.get("id"),
+                "name": label,
+                "owner_id": owner_id,
+                "owner": owner_label,
+                "has_full_perms": has_full_perms,
+                "permissions": {
+                    "view_users": view_users,
+                    "view_groups": view_groups,
+                    "change_users": change_users,
+                    "change_groups": change_groups,
+                },
+            }
+            # Defense in depth: never leak document OCR content.
+            entry.pop("content", None)
+            items.append(entry)
+
+        return {
+            "available": True,
+            "object_type": normalized_type,
+            "using_admin_token": self._using_admin_token,
+            "summary": {
+                "inspected_count": len(items),
+                "total_count": total_count,
+                "unowned_count": unowned_count,
+                "owned_by": owned_by,
+                "without_shared_view_count": without_shared_view_count,
+            },
+            "results": items,
+            "untrusted_data_notice": UNTRUSTED_DATA_NOTICE,
+        }

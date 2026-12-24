@@ -88,15 +88,15 @@ def _normalize_base_url(raw: str | None) -> str:
     return url
 
 
-def _load_token_from_file(path_str: str) -> str:
+def _load_token_from_file(path_str: str, *, env_name: str = "PAPERLESS_TOKEN_FILE") -> str:
     token_path = Path(path_str).expanduser()
     if not token_path.exists():
         raise ConfigError(
             f"Paperless API token file not found at {token_path}. "
-            "Create it outside Git with chmod 600 and set PAPERLESS_TOKEN_FILE."
+            f"Create it outside Git with chmod 600 and set {env_name}."
         )
     if not token_path.is_file():
-        raise ConfigError(f"PAPERLESS_TOKEN_FILE is not a regular file: {token_path}")
+        raise ConfigError(f"{env_name} is not a regular file: {token_path}")
     token = token_path.read_text(encoding="utf-8").strip()
     if not token:
         raise ConfigError(f"Paperless API token file is empty: {token_path}")
@@ -148,6 +148,7 @@ class PaperlessConfig:
 
     base_url: str
     _token: str = field(repr=False)
+    _admin_token: str | None = field(default=None, repr=False)
     verify_ssl: bool = True
     require_approval_token: bool = True
     approval_ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
@@ -160,8 +161,18 @@ class PaperlessConfig:
 
     @property
     def token(self) -> str:
-        """Return the API token without exposing it in repr()."""
+        """Return the primary read-only API token without exposing it in repr()."""
         return self._token
+
+    @property
+    def admin_token(self) -> str | None:
+        """Return the optional higher-privilege read-only diagnostic token, if configured."""
+        return self._admin_token
+
+    @property
+    def has_admin_token(self) -> bool:
+        """Whether an optional PAPERLESS_ADMIN_TOKEN_FILE is configured."""
+        return self._admin_token is not None
 
     @classmethod
     def from_env(
@@ -206,7 +217,16 @@ class PaperlessConfig:
         base_url = _normalize_base_url(merged.get("PAPERLESS_URL"))
 
         token_file = merged.get("PAPERLESS_TOKEN_FILE", "").strip() or DEFAULT_TOKEN_FILE
-        token = _load_token_from_file(token_file)
+        token = _load_token_from_file(token_file, env_name="PAPERLESS_TOKEN_FILE")
+
+        admin_token_file = merged.get("PAPERLESS_ADMIN_TOKEN_FILE", "").strip()
+        admin_token = (
+            _load_token_from_file(
+                admin_token_file, env_name="PAPERLESS_ADMIN_TOKEN_FILE"
+            )
+            if admin_token_file
+            else None
+        )
 
         verify_ssl = _parse_bool(
             merged.get("PAPERLESS_VERIFY_SSL"),
@@ -252,6 +272,7 @@ class PaperlessConfig:
         return cls(
             base_url=base_url,
             _token=token,
+            _admin_token=admin_token,
             verify_ssl=verify_ssl,
             require_approval_token=require_approval_token,
             approval_ttl_seconds=approval_ttl_seconds,

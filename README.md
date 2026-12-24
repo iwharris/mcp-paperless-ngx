@@ -18,7 +18,9 @@ A standalone, strictly read-only **Paperless-ngx** MCP server and global Antigra
 
 | Tool | Stage | Description |
 | :--- | :---: | :--- |
-| `paperless_health` | 1 | Connectivity probe, API version, document count, active tag allowlist |
+| `paperless_health` | 1 | Connectivity probe, API version, document count, active tag allowlist, admin-token status |
+| `inspect_paperless_config` | 1 | Read-only snapshot of Paperless status, users (sanitized), groups, workflows, storage paths, custom fields, and mail rules; degrades gracefully on HTTP 403 |
+| `inspect_object_permissions` | 1 | Queries `?full_perms=true` on documents, tags, correspondents, document types, storage paths, or workflows to diagnose ownership and sharing gaps |
 | `list_tags` | 1 | List tags with IDs and document counts (filtered by `PAPERLESS_ALLOWED_TAGS`) |
 | `list_correspondents` | 1 | List correspondents with IDs and document counts |
 | `list_document_types` | 1 | List document types with IDs and document counts |
@@ -63,6 +65,9 @@ cat > ~/.config/paperless-mcp/config.env <<'EOF'
 PAPERLESS_URL=https://paperless.example.com
 # Optional comma-separated tag allowlist (empty = defer to Paperless user permissions)
 # PAPERLESS_ALLOWED_TAGS=taxes,financial-planning
+# Optional higher-privilege read-only token used ONLY by inspect_paperless_config
+# and inspect_object_permissions (never used for Stage 2 OCR/PDF document retrieval):
+# PAPERLESS_ADMIN_TOKEN_FILE=~/.config/paperless-mcp/admin-token
 # PAPERLESS_VERIFY_SSL=true
 EOF
 chmod 600 ~/.config/paperless-mcp/config.env

@@ -151,6 +151,7 @@ async def test_health_never_echoes_token(tmp_path: Path) -> None:
         "document_count": 55,
         "allowed_tags": ["taxes"],
         "require_approval_token": True,
+        "admin_token_configured": False,
     }
     assert TEST_TOKEN not in repr(health)
 
@@ -358,6 +359,8 @@ async def test_fastmcp_end_to_end_two_stage_approval_flow(tmp_path: Path) -> Non
                 tool_map = {t.name: t for t in tools}
                 assert set(tool_map) == {
                     "paperless_health",
+                    "inspect_paperless_config",
+                    "inspect_object_permissions",
                     "list_tags",
                     "list_correspondents",
                     "list_document_types",
@@ -602,3 +605,210 @@ async def test_taxonomy_cache_reuses_entries_until_ttl_expires(tmp_path: Path) -
             assert tags_route.call_count == 5
         finally:
             await uncached.aclose()
+
+
+@respx.mock
+async def test_inspect_config_graceful_403_and_sanitizes_users(tmp_path: Path) -> None:
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        router.get("/api/status/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "pngx_version": "3.6.0",
+                    "database": {"status": "OK"},
+                    "secret_internal_key": "should-be-stripped",
+                },
+            )
+        )
+        router.get("/api/users/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "count": 1,
+                    "results": [
+                        {
+                            "id": 1,
+                            "username": "admin",
+                            "email": "private@example.com",
+                            "password": "pbkdf2_sha256$secret-hash",
+                            "auth_token": "should-never-leak",
+                            "is_active": True,
+                            "is_staff": True,
+                            "is_superuser": True,
+                            "groups": [2],
+                            "user_permissions": ["view_document"],
+                        }
+                    ],
+                },
+            )
+        )
+        router.get("/api/groups/").mock(return_value=httpx.Response(403))
+        router.get("/api/workflows/").mock(return_value=httpx.Response(404))
+
+        cfg = _make_config(tmp_path)
+        client = PaperlessReadOnlyClient(cfg)
+        try:
+            res = await client.inspect_config(
+                sections=["status", "users", "groups", "workflows"]
+            )
+        finally:
+            await client.aclose()
+
+    assert res["available_sections"] == ["status", "users"]
+    assert res["missing_permissions"] == ["groups"]
+    assert res["sections"]["status"]["available"] is True
+    assert "secret_internal_key" not in res["sections"]["status"]["data"]
+    user = res["sections"]["users"]["results"][0]
+    assert user["username"] == "admin"
+    assert "password" not in user
+    assert "email" not in user
+    assert "auth_token" not in user
+    assert "secret-hash" not in repr(res)
+    assert "should-never-leak" not in repr(res)
+    assert res["sections"]["groups"]["available"] is False
+    assert res["sections"]["groups"]["status_code"] == 403
+    assert res["sections"]["workflows"]["available"] is False
+    assert res["sections"]["workflows"]["status_code"] == 404
+
+
+@respx.mock
+async def test_inspect_object_permissions_resolves_owners_groups_and_strips_ocr(
+    tmp_path: Path,
+) -> None:
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        router.get("/api/tags/").mock(
+            return_value=httpx.Response(200, json=TAGS_RESPONSE)
+        )
+        router.get("/api/users/").mock(
+            return_value=httpx.Response(
+                200, json={"count": 1, "results": [{"id": 1, "username": "owner_admin"}]}
+            )
+        )
+        router.get("/api/groups/").mock(
+            return_value=httpx.Response(
+                200, json={"count": 1, "results": [{"id": 5, "name": "readonly-group"}]}
+            )
+        )
+        router.get("/api/correspondents/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "count": 2,
+                    "results": [
+                        {
+                            "id": 10,
+                            "name": "CRA",
+                            "owner": 1,
+                            "permissions": {
+                                "view": {"users": [], "groups": [5]},
+                                "change": {"users": [], "groups": []},
+                            },
+                        },
+                        {
+                            "id": 11,
+                            "name": "Private Bank",
+                            "owner": 1,
+                            "permissions": {
+                                "view": {"users": [], "groups": []},
+                                "change": {"users": [], "groups": []},
+                            },
+                        },
+                    ],
+                },
+            )
+        )
+        router.get("/api/documents/101/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    **TAX_DOC,
+                    "owner": 1,
+                    "permissions": {
+                        "view": {"users": [], "groups": [5]},
+                        "change": {"users": [], "groups": []},
+                    },
+                },
+            )
+        )
+        router.get("/api/documents/202/").mock(
+            return_value=httpx.Response(200, json={**MEDICAL_DOC, "owner": 1})
+        )
+
+        cfg = _make_config(tmp_path, allowed_tags=frozenset({"taxes"}))
+        client = PaperlessReadOnlyClient(cfg)
+        try:
+            corr_perms = await client.inspect_object_permissions(
+                object_type="correspondent"
+            )
+            assert corr_perms["available"] is True
+            assert corr_perms["summary"]["inspected_count"] == 2
+            assert corr_perms["summary"]["owned_by"] == {"owner_admin": 2}
+            assert corr_perms["summary"]["without_shared_view_count"] == 1
+            assert corr_perms["results"][0]["permissions"]["view_groups"] == [
+                "readonly-group"
+            ]
+
+            doc_perms = await client.inspect_object_permissions(
+                object_type="document", object_id=101
+            )
+            assert doc_perms["available"] is True
+            assert "CONFIDENTIAL OCR BODY" not in repr(doc_perms)
+            assert "content" not in doc_perms["results"][0]
+
+            with pytest.raises(AccessDeniedError, match="PAPERLESS_ALLOWED_TAGS"):
+                await client.inspect_object_permissions(
+                    object_type="document", object_id=202
+                )
+        finally:
+            await client.aclose()
+
+
+@respx.mock
+async def test_admin_token_isolates_diagnostics_from_stage2_documents(
+    tmp_path: Path,
+) -> None:
+    router = respx.mock(base_url=BASE_URL)
+    with router:
+        _mock_taxonomy(router)
+        status_route = router.get("/api/status/").mock(
+            return_value=httpx.Response(200, json={"pngx_version": "3.6.0"})
+        )
+        doc_route = router.get("/api/documents/101/").mock(
+            return_value=httpx.Response(200, json=TAX_DOC)
+        )
+
+        cfg = PaperlessConfig(
+            base_url=BASE_URL,
+            _token="readonly-user-token",
+            _admin_token="admin-diag-token",
+            cache_dir=tmp_path / "pdf-cache",
+        )
+        mcp = create_server(config=cfg)
+
+        async with Client(mcp) as mcp_client:
+            diag = await mcp_client.call_tool(
+                "inspect_paperless_config", {"sections": ["status"]}
+            )
+            assert diag.data["using_admin_token"] is True
+            assert (
+                status_route.calls[-1].request.headers["authorization"]
+                == "Token admin-diag-token"
+            )
+
+            meta = await mcp_client.call_tool(
+                "get_document_metadata", {"document_id": 101}
+            )
+            await mcp_client.call_tool(
+                "get_document_ocr",
+                {
+                    "document_id": 101,
+                    "preview_token": meta.data["preview_token"],
+                    "confirm": True,
+                },
+            )
+            assert (
+                doc_route.calls[-1].request.headers["authorization"]
+                == "Token readonly-user-token"
+            )
